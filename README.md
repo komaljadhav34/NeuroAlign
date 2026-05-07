@@ -1,6 +1,6 @@
-# Brain-First Model Tuning Toolkit
+# NeuroAlign
 
-The **Brain-First Model Tuning Toolkit** is a multimodal affective computing engine designed to continuously align Large Language Model (LLM) responses with the real-time emotional state of the user. It leverages deep learning (CNN-LSTM) over keystroke dynamics, facial expression recognition, and textual sentiment analysis to dynamically adapt system prompts, generating highly contextual, empathetic, and responsive AI interactions.
+The **NeuroAlign** is a multimodal affective computing engine designed to continuously align Large Language Model (LLM) responses with the real-time emotional state of the user. It leverages deep learning (CNN-LSTM) over keystroke dynamics, facial expression recognition, and textual sentiment analysis to dynamically adapt system prompts, generating highly contextual, empathetic, and responsive AI interactions.
 
 ## Architecture & Modalities
 
