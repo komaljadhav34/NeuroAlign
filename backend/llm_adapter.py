@@ -1,12 +1,11 @@
 """
 LLM Adaptation Engine — translates emotional state into LLM parameters
 and calls Gemini with emotionally adapted system prompts.
+Conversation history is owned by the caller (per-session, see sessions.py).
 """
-import asyncio
 import time
-import llm_client
 
-conversation_history: list[dict] = []
+import llm_client
 
 BASE_SYSTEM_PROMPT = """You are a helpful, knowledgeable assistant. You respond naturally to whatever the user asks — whether it's coding help, learning, creative work, or just conversation.
 
@@ -108,8 +107,17 @@ def get_latency(zone: str) -> int:
     return ZONE_ADAPTATION.get(zone, ZONE_ADAPTATION["neutral"])["latency_ms"]
 
 
-async def generate_response(user_message: str, emotional_state: dict) -> dict:
+def generate_response(user_message: str, emotional_state: dict, history: list) -> dict:
+    """
+    Build the adapted prompt and call the LLM.
+
+    history: the session's prior turns (OpenAI-style dicts). It is read but
+             NOT modified here — the caller appends the new turn on success.
+    Blocking call: run it in a worker thread from async code.
+    """
     zone    = emotional_state.get("zone", "neutral")
+    if zone not in ZONE_ADAPTATION:
+        zone = "neutral"
     emotion = emotional_state.get("emotion", "neutral")
 
     system_prompt = build_system_prompt(zone, emotion)
@@ -117,22 +125,17 @@ async def generate_response(user_message: str, emotional_state: dict) -> dict:
     memory_depth  = get_memory_window(zone)
     latency_ms    = get_latency(zone)
 
-    recent_history = conversation_history[-(memory_depth * 2):]
+    recent_history = history[-(memory_depth * 2):] if memory_depth > 0 else []
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(recent_history)
     messages.append({"role": "user", "content": user_message})
 
     if latency_ms > 0:
-        await asyncio.sleep(latency_ms / 1000.0)
+        time.sleep(latency_ms / 1000.0)
 
-    start_time    = time.time()
+    start_time    = time.perf_counter()
     response_text = llm_client.generate_chat_response(messages, temperature)
-    elapsed_ms    = int((time.time() - start_time) * 1000)
-
-    conversation_history.append({"role": "user",      "content": user_message})
-    conversation_history.append({"role": "assistant", "content": response_text})
-    if len(conversation_history) > 40:
-        conversation_history[:] = conversation_history[-40:]
+    elapsed_ms    = int((time.perf_counter() - start_time) * 1000)
 
     return {
         "response": response_text,
@@ -145,12 +148,7 @@ async def generate_response(user_message: str, emotional_state: dict) -> dict:
             "memory_depth":       memory_depth,
             "latency_ms":         latency_ms,
             "actual_latency_ms":  elapsed_ms,
-            "system_prompt_tone": ZONE_ADAPTATION.get(zone, {}).get("tone", "balanced"),
-            # Pass effective weights through so frontend can show active sources
+            "system_prompt_tone": ZONE_ADAPTATION[zone]["tone"],
             "effective_weights":  emotional_state.get("effective_weights", {}),
         },
     }
-
-
-def clear_history():
-    conversation_history.clear()

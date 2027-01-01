@@ -1,11 +1,16 @@
+# Core API
 fastapi==0.115.0
 uvicorn[standard]==0.30.0
-google-genai==1.7.0
-python-dotenv==1.0.1
-numpy>=1.26.0,<2.0.0
-scikit-learn==1.6.1
-joblib==1.4.2
 pydantic==2.9.0
-torch>=2.0.0
-deepface
+python-dotenv==1.0.1
+
+# LLM
+google-genai==1.7.0
+
+# ML / inference
+numpy>=1.26.0,<2.0.0
+scikit-learn==1.6.1        # must match the version used to pickle the label encoder
+joblib==1.4.2
+torch>=2.0.0               # CPU wheel: pip install --index-url https://download.pytorch.org/whl/cpu torch
+deepface==0.0.106          # facial emotion (ONNX runtime backend)
 opencv-python>=4.8.0

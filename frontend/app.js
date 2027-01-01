@@ -1,12 +1,42 @@
 /* ═══════════════════════════════════════════════════════════
-   Brain-First Model Tuning Toolkit — Frontend Logic
+   NeuroAlign — Frontend Logic
    Keystroke capture, facial capture, chat
    ═══════════════════════════════════════════════════════════ */
 
 const API = window.location.origin;
 
+// ── Limits (keep in sync with backend config) ──
+const MAX_KEYSTROKES     = 1000;   // rolling window of buffered key events
+const MAX_FRAMES         = 6;      // rolling window of captured webcam frames
+const REQUEST_TIMEOUT_MS = 60000;
+
+// ── Session id: per browser tab, overridable with ?session=<id> ──
+const SESSION_ID = (() => {
+    const valid = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(v);
+    try {
+        const fromUrl = new URLSearchParams(window.location.search).get('session');
+        if (valid(fromUrl)) { sessionStorage.setItem('neuroalign_session', fromUrl); return fromUrl; }
+        const stored = sessionStorage.getItem('neuroalign_session');
+        if (valid(stored)) return stored;
+    } catch (e) { /* storage unavailable */ }
+    const id = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID().replace(/-/g, '')
+        : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    try { sessionStorage.setItem('neuroalign_session', id); } catch (e) { /* ignore */ }
+    return id;
+})();
+
+function apiFetch(path, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const headers = { 'X-Session-ID': SESSION_ID, ...(options.headers || {}) };
+    return fetch(`${API}${path}`, { ...options, headers, signal: controller.signal })
+        .finally(() => clearTimeout(timer));
+}
+
 // ── State ──
 let keystrokeBuffer = [];
+let isSending       = false;
 
 // ── Camera State ──
 let cameraEnabled   = false;
@@ -72,15 +102,17 @@ async function startCamera() {
         video.srcObject = videoStream;
         cameraEnabled   = true;
 
-       // Change these two lines:
         btnCamera.textContent      = 'Disable Camera Detection';
-        btnCamera.classList.add('camera-active');
+        btnCamera.classList.add('sensor-active');
         cameraStatusEl.textContent = ' Camera active — facial emotion being detected';
         sigFacialEmotion.textContent = 'detecting...';
         document.getElementById('sig-facial').classList.add('active');
 
     } catch (err) {
-        cameraStatusEl.textContent = 'Camera permission denied';
+        console.warn('Camera unavailable:', err);
+        cameraStatusEl.textContent = (err && err.name === 'NotAllowedError')
+            ? 'Camera permission denied'
+            : 'Camera unavailable on this device/browser';
         sigFacialEmotion.textContent = 'denied';
         cameraEnabled = false;
     }
@@ -110,7 +142,7 @@ function captureFrame() {
     const canvas = document.createElement('canvas');
     canvas.width  = 320;
     canvas.height = 240;
-    canvas.getContext('2d').drawImage(video, 0, 0);
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg', 0.7);
 }
 
@@ -147,18 +179,23 @@ chatInput.addEventListener('keydown', (e) => {
         capturedFrames  = [];
         captureInterval = setInterval(() => {
             const frame = captureFrame();
-            if (frame) capturedFrames.push(frame);
+            if (frame) {
+                capturedFrames.push(frame);
+                if (capturedFrames.length > MAX_FRAMES) capturedFrames.shift();
+            }
         }, 2000);
     }
 
-    if (!keystrokeTrackingEnabled) return;
+    if (!keystrokeTrackingEnabled || e.repeat) return;
 
     keystrokeBuffer.push({
         keyCode: e.keyCode || e.which,
         keyDown: performance.now(),
         keyUp:   null,
-        key:     e.key,
     });
+    if (keystrokeBuffer.length > MAX_KEYSTROKES) {
+        keystrokeBuffer.splice(0, keystrokeBuffer.length - MAX_KEYSTROKES);
+    }
 });
 
 chatInput.addEventListener('keyup', (e) => {
@@ -193,8 +230,10 @@ chatInput.addEventListener('input', () => {
 
 chatForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSending) return;
     const message = chatInput.value.trim();
     if (!message) return;
+    isSending = true;
 
     addMessage(message, 'user');
     chatInput.value = '';
@@ -207,6 +246,9 @@ chatForm.addEventListener('submit', async (e) => {
     if (cameraEnabled) {
         const finalFrame = captureFrame();
         if (finalFrame) capturedFrames.push(finalFrame);
+    }
+    if (capturedFrames.length > MAX_FRAMES) {
+        capturedFrames = capturedFrames.slice(-MAX_FRAMES);
     }
 
     // Prepare keystroke events — normalise to seconds from first keydown
@@ -229,18 +271,29 @@ chatForm.addEventListener('submit', async (e) => {
     const typingEl = showTyping();
 
     try {
-        const res = await fetch(`${API}/api/chat`, {
+        const res = await apiFetch('/api/chat', {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message,
                 keystroke_events: events,
                 facial_frames:    framesToSend,
+                session_id:       SESSION_ID,
             }),
         });
 
-        const data = await res.json();
+        let data = null;
+        try { data = await res.json(); } catch (e) { /* non-JSON body */ }
         typingEl.remove();
+
+        if (!res.ok || !data || !data.adaptation) {
+            const detail = data && data.detail
+                ? (Array.isArray(data.detail) ? data.detail.map(d => d.msg).join('; ') : data.detail)
+                : `HTTP ${res.status}`;
+            addMessage(`Request failed: ${detail}`, 'system');
+            setConnected(res.status < 500);
+            return;
+        }
 
         const meta     = data.adaptation;
         const metaText = `zone: ${meta.zone} | temp: ${meta.temperature} | tone: ${meta.system_prompt_tone}`;
@@ -253,12 +306,15 @@ chatForm.addEventListener('submit', async (e) => {
 
     } catch (err) {
         typingEl.remove();
-        addMessage('Connection error. Is the backend running?', 'system');
+        addMessage(err && err.name === 'AbortError'
+            ? 'The request timed out. Please try again.'
+            : 'Connection error. Is the backend running?', 'system');
         setConnected(false);
+    } finally {
+        isSending = false;
+        btnSend.disabled = false;
+        chatInput.focus();
     }
-
-    btnSend.disabled = false;
-    chatInput.focus();
 });
 
 
@@ -290,24 +346,36 @@ function addMessage(text, type, meta = null) {
 }
 
 
-function renderMarkdown(text) {
-    let html = text
+function escapeHtml(str) {
+    return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code class="lang-$1">$2</code></pre>')
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function renderMarkdown(text) {
+    // Escape first (XSS-safe), pull code blocks out so inline rules don't touch them.
+    const blocks = [];
+    let html = escapeHtml(text || '')
+        .replace(/```([\w+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+            blocks.push(`<pre><code class="lang-${lang}">${code.replace(/\n$/, '')}</code></pre>`);
+            return `\u0000${blocks.length - 1}\u0000`;
+        })
+        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+        .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
         .replace(/^### (.+)$/gm, '<h4>$1</h4>')
         .replace(/^## (.+)$/gm,  '<h3>$1</h3>')
         .replace(/^# (.+)$/gm,   '<h2>$1</h2>')
         .replace(/^---$/gm, '<hr>')
-        .replace(/^[\-\*] (.+)$/gm, '<li>$1</li>')
-        .replace(/^\d+\. (.+)$/gm,  '<li>$1</li>')
-        .replace(/((?:<li>.*<\/li>\n?)+)/g, '<ul>$1</ul>')
-        .replace(/\n\n/g, '</p><p>')
+        .replace(/^[ \t]*[-*] (.+)$/gm, '<li>$1</li>')
+        .replace(/^[ \t]*\d+\. (.+)$/gm,  '<li>$1</li>')
+        .replace(/((?:<li>.*<\/li>\n?)+)/g, (m) => '<ul>' + m.replace(/\n/g, '') + '</ul>')
+        .replace(/\n\n+/g, '</p><p>')
         .replace(/\n/g,   '<br>');
+    html = html.replace(/\u0000(\d+)\u0000/g, (_, i) => blocks[Number(i)]);
     return '<p>' + html + '</p>';
 }
 
@@ -376,7 +444,10 @@ function updateSignals(signals) {
     // Facial
     if (signals.facial) {
         const f = signals.facial;
-        if (f.camera_active && f.confidence > 0) {
+        if (f.camera_active && f.available === false) {
+            sigFacialEmotion.textContent = 'unavailable';
+            sigFacialConf.style.width    = '0%';
+        } else if (f.camera_active && f.confidence > 0) {
             sigFacialEmotion.textContent = f.emotion || '—';
             sigFacialConf.style.width    = (f.confidence * 100) + '%';
             document.getElementById('sig-facial').classList.add('active');
@@ -392,10 +463,10 @@ function updateAdaptation(adapt) {
     if (!adapt) return;
 
     adaptTone.textContent    = adapt.system_prompt_tone || 'balanced';
-    const temp               = adapt.temperature || 0.6;
+    const temp               = Number.isFinite(adapt.temperature) ? adapt.temperature : 0.6;
     adaptTempBar.style.width = (temp * 100) + '%';
     adaptTemp.textContent    = temp.toFixed(1);
-    adaptMemory.textContent  = (adapt.memory_depth || 7) + ' msgs';
+    adaptMemory.textContent  = (adapt.memory_depth ?? 7) + ' msgs';
 
     // effective_weights is now passed through from emotional_state
     // via llm_adapter.py — shows which modalities actually contributed
@@ -421,7 +492,10 @@ function updateAdaptation(adapt) {
 // ═══════════════════════════════════════════════════════════
 
 btnReset.addEventListener('click', async () => {
-    try { await fetch(`${API}/api/reset`, { method: 'POST' }); } catch (e) { /* silent */ }
+    try { await apiFetch('/api/reset', { method: 'POST' }); } catch (e) { /* silent */ }
+
+    clearInterval(captureInterval);
+    captureInterval = null;
 
     chatMessages.innerHTML = `
         <div class="message system-message fade-in">
@@ -490,21 +564,25 @@ function setConnected(connected) {
 
 async function checkStatus() {
     try {
-        const res = await fetch(`${API}/api/status`);
+        const res = await apiFetch('/api/health');
         setConnected(res.ok);
     } catch (e) {
         setConnected(false);
     }
 }
 
-// Pressing Enter submits (Shift+Enter = newline)
+// Pressing Enter submits (Shift+Enter = newline); ignore IME composition
 chatInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
-        chatForm.dispatchEvent(new Event('submit'));
+        if (isSending) return;
+        if (typeof chatForm.requestSubmit === 'function') chatForm.requestSubmit();
+        else chatForm.dispatchEvent(new Event('submit', { cancelable: true }));
     }
 });
 
 // ── Init ──
+connectionStatus.title = `Session: ${SESSION_ID}`;
 checkStatus();
+setInterval(checkStatus, 30000);
 chatInput.focus();

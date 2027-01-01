@@ -1,0 +1,46 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── Virtual environments ──
+.venv/
+venv/
+env/
+ENV/
+
+# ── Secrets / local config ──
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ── Jupyter ──
+.ipynb_checkpoints/
+
+# ── Data / runtime artefacts ──
+data/
+logs/
+*.log
+.deepface/
+
+# ── IDE / OS ──
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Claude Code local settings ──
+.claude/settings.local.json

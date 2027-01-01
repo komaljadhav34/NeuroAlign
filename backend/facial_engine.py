@@ -1,21 +1,45 @@
 """
-Facial Expression Engine — Brain First Model Tuning Toolkit
-Uses DeepFace pretrained model. No training needed.
-Returns signals in the same format as keystroke engine
-so fusion.py needs zero changes.
+Facial Expression Engine — NeuroAlign
+Uses the DeepFace pretrained emotion model. No training needed.
+Returns signals in the same format as the keystroke engine
+so fusion.py can consume them directly.
 """
 import base64
+import binascii
+import logging
+import threading
+from collections import Counter
+
 import numpy as np
 
-# Lazy import — DeepFace loads slowly, do it once on first call
+from config import FACIAL_ENABLED, MAX_FRAME_BYTES
+
+log = logging.getLogger("facial_engine")
+
+# Lazy import — DeepFace loads slowly, do it once on first call.
 _deepface = None
+_available = FACIAL_ENABLED
+_import_lock = threading.Lock()
+_analyze_lock = threading.Lock()   # serialise model calls (shared session, bounded memory)
+
 
 def _get_deepface():
-    global _deepface
+    global _deepface, _available
     if _deepface is None:
-        from deepface import DeepFace
-        _deepface = DeepFace
+        with _import_lock:
+            if _deepface is None:
+                try:
+                    from deepface import DeepFace
+                    _deepface = DeepFace
+                except Exception as e:
+                    _available = False
+                    log.error("DeepFace unavailable - facial detection disabled: %s", e)
+                    raise
     return _deepface
+
+
+def is_available() -> bool:
+    return _available
 
 
 # DeepFace 7 emotions → your 4 classes → valence/arousal
@@ -34,13 +58,16 @@ def _decode_frame(b64_string: str):
     """Decode base64 JPEG from browser canvas → OpenCV BGR numpy array."""
     try:
         import cv2
+        if not isinstance(b64_string, str) or len(b64_string) > MAX_FRAME_BYTES:
+            return None
         if ',' in b64_string:
-            b64_string = b64_string.split(',')[1]
-        img_bytes = base64.b64decode(b64_string)
-        nparr     = np.frombuffer(img_bytes, np.uint8)
-        frame     = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        return frame
-    except Exception:
+            b64_string = b64_string.split(',', 1)[1]
+        img_bytes = base64.b64decode(b64_string, validate=False)
+        if not img_bytes:
+            return None
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    except (binascii.Error, ValueError, Exception):
         return None
 
 
@@ -65,13 +92,24 @@ def _analyze_frame(frame):
         return 'neutral', 0.0, 0.0, 0.0
     try:
         frame = _preprocess(frame)
-        result = _get_deepface().analyze(
-            frame,
-            actions=['emotion'],
-            enforce_detection=False,
-            silent=True
-        )
-        emotions   = result[0]['emotion']           # {emotion: score 0-100}
+        deepface = _get_deepface()
+        with _analyze_lock:
+            result = deepface.analyze(
+                frame,
+                actions=['emotion'],
+                enforce_detection=False,
+                silent=True
+            )
+        if isinstance(result, list):
+            result = result[0]
+        # With enforce_detection=False DeepFace classifies the WHOLE image when
+        # no face is found (face_confidence == 0) and can return a confident
+        # but meaningless emotion (e.g. a black frame → "angry 81%"). Discard it.
+        if float(result.get('face_confidence', 1.0) or 0.0) <= 0.0:
+            return 'neutral', 0.0, 0.0, 0.0
+        emotions   = result['emotion']              # {emotion: score 0-100}
+        if not emotions:
+            return 'neutral', 0.0, 0.0, 0.0
         dominant   = max(emotions, key=emotions.get)
         confidence = emotions[dominant] / 100.0
 
@@ -83,7 +121,8 @@ def _analyze_frame(frame):
         )
         return zone, valence, arousal, confidence
 
-    except Exception:
+    except Exception as e:
+        log.debug("Frame analysis failed: %s", e)
         return 'neutral', 0.0, 0.0, 0.0
 
 
@@ -103,6 +142,8 @@ def predict_facial_emotion(b64_frames: list) -> dict:
     """
     if not b64_frames:
         return _neutral_signal(camera_active=False)
+    if not _available:
+        return _neutral_signal(camera_active=True, available=False)
 
     results = []
     for b64 in b64_frames:
@@ -123,7 +164,6 @@ def predict_facial_emotion(b64_frames: list) -> dict:
     avg_conf   = total_conf / len(valid)
 
     # Dominant zone by weighted vote
-    from collections import Counter
     votes = Counter()
     for zone, v, a, c in valid:
         votes[zone] += c
@@ -147,11 +187,13 @@ def predict_facial_emotion(b64_frames: list) -> dict:
         'confidence':    round(float(avg_conf), 3),
         'n_frames':      len(valid),
         'camera_active': True,
+        'available':     True,
     }
 
 
-def _neutral_signal(camera_active: bool) -> dict:
+def _neutral_signal(camera_active: bool, available: bool = True) -> dict:
     return {
+        'available':     available,
         'source':        'facial',
         'emotion':       'neutral',
         'zone':          'neutral',
@@ -164,16 +206,18 @@ def _neutral_signal(camera_active: bool) -> dict:
 
 
 def warmup():
-    """Pre-load DeepFace weights at server startup. First call takes 3-5s."""
+    """Pre-load DeepFace weights at server startup (first call downloads/loads the model)."""
+    global _available
+    if not FACIAL_ENABLED:
+        log.info("Facial detection disabled via FACIAL_ENABLED=false")
+        return
     try:
-        print("  Warming up DeepFace model...")
+        log.info("Warming up DeepFace model...")
         dummy = np.zeros((240, 320, 3), dtype=np.uint8)
-        _get_deepface().analyze(
-            dummy,
-            actions=['emotion'],
-            enforce_detection=False,
-            silent=True
-        )
-        print("   DeepFace ready")
+        deepface = _get_deepface()
+        with _analyze_lock:
+            deepface.analyze(dummy, actions=['emotion'], enforce_detection=False, silent=True)
+        log.info("DeepFace ready")
     except Exception as e:
-        print(f"   DeepFace warmup failed: {e} — facial detection disabled")
+        _available = False
+        log.error("DeepFace warmup failed - facial detection disabled: %s", e)

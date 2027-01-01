@@ -9,6 +9,11 @@ raw keystroke events from the frontend.
 Input: list of keystroke events with keyCode, keyDown, keyUp (seconds)
 Output: dict with emotion, valence, arousal, confidence, source
 """
+import logging
+import math
+import threading
+from collections import OrderedDict
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -23,7 +28,15 @@ from config import (
     MAX_SEQ_LEN, SEQ_FEAT_DIM, STAT_DIM, N_CLASSES,
 )
 
+log = logging.getLogger("keystroke_engine")
+
 TIMING_COLS = ['D1U1', 'D1U2', 'D1D2', 'U1D2', 'U1U2', 'D1U3', 'D1D3']
+MAX_LIVE_BASELINES = 5000          # cap on per-user rolling baselines kept in memory
+MAX_DWELL_SECONDS  = 10.0          # ignore absurd key holds (stuck keys, tab switches)
+
+_baseline_lock  = threading.Lock()
+_inference_lock = threading.Lock()
+_live_baselines: "OrderedDict[str, np.ndarray]" = OrderedDict()
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -121,37 +134,76 @@ try:
     ks_model.eval()
 
     KS_AVAILABLE = True
-    print(f"[KeystrokeEngine] CNN-LSTM loaded — classes: {list(ks_label_encoder.classes_)}")
-    print(f"[KeystrokeEngine] Global baseline from {len(ks_user_baselines)} training users")
+    log.info("CNN-LSTM loaded - classes: %s", list(ks_label_encoder.classes_))
+    log.info("Global baseline from %d training users", len(ks_user_baselines))
 
 except Exception as e:
-    print(f"[KeystrokeEngine] Model not available: {e}")
+    log.error("Keystroke model not available: %s", e)
 
 
 # ══════════════════════════════════════════════════════════════════════════
 # Background Calibration (Learning user's pattern over time)
 # ══════════════════════════════════════════════════════════════════════════
 
+def _get_baseline(uid: str) -> np.ndarray:
+    """Live (rolling) baseline first, then training-set baseline, then global mean."""
+    with _baseline_lock:
+        if uid in _live_baselines:
+            return _live_baselines[uid]
+    return ks_user_baselines.get(uid, _GLOBAL_BASELINE)
+
+
 def update_rolling_baseline(uid: str, timing_rows: list, alpha: float = 0.15):
     """
-    Incrementally updates the user's personal baseline using an Exponential Moving Average (EMA).
-    This allows the system to slowly 'learn' the user's natural typing speed in the background.
+    Incrementally update the user's personal baseline with an EMA of the
+    batch median, so the system slowly learns the user's natural typing speed.
+    Live baselines are kept separate from the training baselines and capped
+    (LRU) so arbitrary user ids cannot grow memory without bound.
     """
-    if uid not in ks_user_baselines:
-        ks_user_baselines[uid] = _GLOBAL_BASELINE.copy()
-
     if not timing_rows:
         return
 
-    batch_timings = []
-    for row in timing_rows:
-        batch_timings.append([row.get(col, 0.0) for col in TIMING_COLS])
-    
-    batch_timings = np.array(batch_timings, dtype=np.float32)
-    batch_median = np.median(batch_timings, axis=0)
+    batch = np.array([[float(row.get(col, 0.0)) for col in TIMING_COLS] for row in timing_rows],
+                     dtype=np.float32)
+    batch_median = np.median(batch, axis=0)
 
-    current_baseline = ks_user_baselines[uid]
-    ks_user_baselines[uid] = (1.0 - alpha) * current_baseline + alpha * batch_median
+    with _baseline_lock:
+        current = _live_baselines.get(uid)
+        if current is None:
+            current = np.asarray(ks_user_baselines.get(uid, _GLOBAL_BASELINE), dtype=np.float32)
+        _live_baselines[uid] = ((1.0 - alpha) * current + alpha * batch_median).astype(np.float32)
+        _live_baselines.move_to_end(uid)
+        while len(_live_baselines) > MAX_LIVE_BASELINES:
+            _live_baselines.popitem(last=False)
+
+
+def reset_user_baseline(uid: str) -> None:
+    with _baseline_lock:
+        _live_baselines.pop(uid, None)
+
+
+def sanitize_events(events: list) -> list:
+    """
+    Keep only well-formed events: numeric keyCode, finite keyDown/keyUp with
+    0 <= dwell <= MAX_DWELL_SECONDS. Returned sorted by keyDown.
+    """
+    clean = []
+    for e in events or []:
+        if not isinstance(e, dict):
+            continue
+        try:
+            kd = float(e.get("keyDown"))
+            ku = float(e.get("keyUp"))
+            kc = int(float(e.get("keyCode", 0)))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(kd) and math.isfinite(ku)):
+            continue
+        if ku < kd or (ku - kd) > MAX_DWELL_SECONDS:
+            continue
+        clean.append({"keyCode": kc, "keyDown": kd, "keyUp": ku})
+    clean.sort(key=lambda ev: ev["keyDown"])
+    return clean
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -205,7 +257,7 @@ def build_inference_sequence(timing_rows: list, uid: str = "default") -> tuple:
         mask (1, 100)     bool    — True=real key, False=padding
         stat (1, 21)      float32 — mean/std/median of timing cols
     """
-    baseline = ks_user_baselines.get(uid, _GLOBAL_BASELINE)
+    baseline = _get_baseline(uid)
 
     rows = []
     for ev in timing_rows:
@@ -259,25 +311,27 @@ def predict_keystroke_emotion(events: list, uid: str = "live_user", update_basel
     if not KS_AVAILABLE:
         return _neutral_result("keystroke_unavailable")
 
-    valid = [e for e in events if e.get("keyUp") is not None]
+    valid = sanitize_events(events)
     if len(valid) < 5:
         return _neutral_result("keystroke_insufficient_data")
 
     timing_rows = compute_timing_features(valid)
-    
-    if update_baseline:
-        update_rolling_baseline(uid, timing_rows)
 
+    # Infer against the baseline learned so far, THEN fold this batch in,
+    # so a message is never judged against a baseline that already contains it.
     seq, mask, stat = build_inference_sequence(timing_rows, uid)
 
-    with torch.no_grad():
+    with _inference_lock, torch.no_grad():
         logits = ks_model(
             torch.tensor(seq,  dtype=torch.float32),
             torch.tensor(mask, dtype=torch.bool),
             torch.tensor(stat, dtype=torch.float32),
         )
 
-    probs      = torch.softmax(logits, dim=-1).squeeze().numpy()
+    if update_baseline:
+        update_rolling_baseline(uid, timing_rows)
+
+    probs      = torch.softmax(logits, dim=-1).reshape(-1).numpy()
     pred_idx   = int(probs.argmax())
     emotion    = ks_label_encoder.inverse_transform([pred_idx])[0]
     confidence = float(probs[pred_idx])
@@ -299,6 +353,6 @@ def predict_keystroke_emotion(events: list, uid: str = "live_user", update_basel
 def _neutral_result(source: str = "keystroke") -> dict:
     return {
         "emotion": "neutral", "valence": 0.0, "arousal": 0.0,
-        "confidence": 0.2, "source": source,
+        "confidence": 0.0, "source": source,
         "n_keystrokes": 0, "error_ratio": 0.0,
     }
